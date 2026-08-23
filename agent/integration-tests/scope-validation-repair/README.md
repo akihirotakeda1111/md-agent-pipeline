@@ -50,7 +50,7 @@ scope-validation-repair/
 
 Case 05の本番 `outcome` は `ESCALATED` です。adapterは `message` から `REPAIR_LIMIT_REACHED` を推論しません。
 
-`.agent/state/{spec.id}.json` は現在 production `run_task_cycle()` が scope 対象から外します。このsuiteは `.agent/state/leaked.json` のような **別ファイル** へのCodex変更だけを見ます。`.agent/state/**` 全体がCodex変更から保護されていることまでは保証しません。これは既知のProduction Gapです。adapterでは回避・模倣しません。
+`.agent/state/{spec.id}.json` は、Codex 前後の fingerprint が一致した場合だけ production `run_task_cycle()` の scope artifact から外れます。Codex による current state の作成・変更・削除・置換は `STATE_TAMPERED` / `SCOPE_VIOLATION` です。このsuiteのCase 09は `.agent/state/leaked.json` のような **別ファイル** への変更を確認し、current state fingerprint の回帰は `agent/tests/test_runtime_edit_policy.py` が所有します。adapterではこの判定を回避・模倣しません。
 
 ## 実行
 
@@ -103,7 +103,7 @@ Phase 2 parserやtask selectionをadapter内に再実装してはいけません
 - `validation_attempts`
 - event count / event ordering
 - scope-before-validation trace assertion
-- `.agent/state/{spec.id}.json` へのCodex変更のscope検出（productionがこのpathをscope対象外にしている既知Gap。adapterでは埋めない）
+- current state fingerprint / `STATE_TAMPERED` のこのsuite固有case（Productionとunit testでは実装・検証済み。adapterへ判定を複製しない）
 
 ## Fake Codex
 

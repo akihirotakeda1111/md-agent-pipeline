@@ -1,220 +1,146 @@
 # md-agent-pipeline
 
-Markdown Task Spec を決定論的 Orchestrator が解釈し、OpenAI Codex CLI へ実装を委譲するための基盤です。
+## Overview
 
-現在は Phase 7（CodeRabbit Asynchronous Review Loop）までです。Pull Request の merge は自動化しません。
+`md-agent-pipeline` は、人間が Markdown で定義した Task Spec を、GitHub Actions 上の決定論的 Orchestrator が OpenAI Codex CLI へ安全に委譲するためのパイプラインです。Codex は実装を担当し、Orchestrator は Work Unit の同一性、編集範囲、検証、再試行、Git、Pull Request、失敗時の扱いを機械的に管理します。
 
-## Language
+全体の流れは、Markdown Task Spec → GitHub Actions → Deterministic Orchestrator → Codex CLI → Scope / Validation → Delivery → Pull Request です。作成された Pull Request は CodeRabbit が非同期レビューし、Review Orchestrator が現在の PR 状態を再取得して分類結果へ決定論的ポリシーを適用したうえで、人間へ判断を引き渡します。
 
-Orchestrator は **Python 3.11+** です。
+現在の MVP は Pull Request 作成とレビュー収束までを対象とし、最終的なレビューと merge は人間が所有します。
 
-このリポジトリに既存の application stack はなかったため、GitHub Actions から呼び出す決定論的 CLI・JSON/schema 処理向けに Python を選びました。テストは pytest、lint / format は ruff です。
-runtime dependency は PyYAML と jsonschema のみです。
+## Motivation
 
-## Layout
+Codex CLI を CI から直接呼ぶだけでは、モデルの判断とリポジトリの制御権限が同じ境界に集まり、再実行時の整合性や失敗時の意味が曖昧になります。このプロジェクトでは、LLM と control plane の役割を分離します。
 
-```text
-agent/                 Orchestrator code
-  config.json          Shared configuration
-  config.py            Config loader
-  errors.py            Error categories
-  logger.py            JSON Lines event logger
-  spec.py              Task Spec parser / validator
-  state.py             Execution State + state machine
-  select.py            Deterministic task selection
-  scripts/             CLI entrypoints
-  schemas/             JSON Schema
-  prompts/             Codex implementation / repair prompts
-  codex_runner.py      Official `codex exec` runner
-  gitutil.py / scope.py / validation.py / classify.py / cycle.py
-  gitwrite.py / github_api.py / reconcile.py / delivery.py
-  tests/
-.github/workflows/     Task Spec intake, execute, commit/PR deliver, async CodeRabbit review
-.agent/state/          Orchestrator-owned ephemeral runtime metadata
-specs/tasks/           Human-owned Task Specs
+- LLM は、Task Spec とリポジトリの状態を読んで実装判断を行います。
+- Scope、Identity、Validation、Retry、Git、Pull Request、Failure semantics は deterministic code が所有します。
+- Prompt はモデルへの指示であり、security boundary ではありません。許可判定は設定、実際の Git 差分、Schema、GitHub API の現在値から行います。
+
+この分離により、LLM の柔軟な実装能力を利用しながら、CI/CD の権限と停止条件を監査可能なコード側に残します。
+
+## What This Project Does
+
+- Markdown Task Spec driven execution
+- Codex CLI による Task 単位の実装
+- Runtime Edit Policy と実 Git 差分による deterministic scope enforcement
+- Task validation、Final Verification、bounded repair
+- canonical Spec path と digest を含む Work Unit identity binding
+- Orchestrator 所有の commit、push、GitHub Pull Request delivery
+- CodeRabbit による asynchronous review
+- semantic classifier と deterministic review policy
+- READY / FAILED / ESCALATED 状態を伴う human handoff
+
+内部モジュールと実行方法は [Orchestrator Developer Guide](agent/README.md) を参照してください。
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    H1["Human<br/>intent and Task Spec ownership"] --> S["Markdown Task Spec"]
+    S --> G["GitHub Actions<br/>trigger and environment"]
+    G --> O["Deterministic Orchestrator<br/>identity / scope / validation"]
+    O --> C["Codex CLI<br/>implementation judgment"]
+    C --> O
+    O --> D["Delivery<br/>verify / commit / push"]
+    D --> P["Pull Request"]
+    P --> CR["CodeRabbit<br/>asynchronous review"]
+    CR --> R["Review Orchestrator<br/>collect / classify / policy"]
+    R --> H2["Human<br/>review and merge decision"]
 ```
 
-## Development
+GitHub Actions は trigger、実行環境、権限分離、artifact 受け渡しを担当します。実装判断は Codex、実行と配送の可否判断は Orchestrator、最終判断は人間の責務です。
+
+## End-to-End Flow
+
+1. **DEFINE** — 人間が目的、非目標、禁止事項、編集範囲、Task、検証方法を Markdown Task Spec に定義します。
+2. **TRIGGER** — Task Spec の変更または明示的な dispatch が GitHub Actions を起動します。
+3. **EXECUTE** — Orchestrator が Task を決定論的に選択し、Codex CLI へ実装を委譲します。
+4. **VALIDATE** — Orchestrator が実際の Git 差分を scope と照合し、Task validation と Final Verification を実行します。修復可能な失敗だけを上限付きで再試行します。
+5. **DELIVER** — 検証済み report と patch を別の権限境界で再検証し、成功時だけ commit、push、Pull Request 作成を行います。
+6. **REVIEW** — CodeRabbit の非同期レビューを契機に、Review Orchestrator が current PR HEAD と feedback を API から再取得し、semantic classification と deterministic policy を適用します。
+7. **HUMAN DECISION** — 人間が READY または ESCALATED の文脈を確認し、修正、再実行、または merge を判断します。
+
+## Key Design Principles
+
+- **Prompt is not a security boundary.** Prompt 内の許可表現ではなく、Repository-controlled policy と actual diff が編集可否を決めます。
+- **Git actual diff is the source of truth for scope.** Codex の自己申告ではなく、tracked / untracked / rename / delete を含む実差分を検査します。
+- **Task Spec is Human-owned.** 目的、Task、scope、validation は人間が定義し、Runtime Edit Policy により Codex から保護されます。
+- **Codex does not own Git or the GitHub control plane.** Codex は commit、push、PR 作成、merge を行わず、GitHub credential も受け取りません。
+- **`.agent/state` is ephemeral runtime metadata.** ローカルまたは同一 run 内の実行補助であり、GitHub Actions の durable resume source ではありません。
+- **Git / PR / GitHub are durable reconciliation sources.** 配送済み Work Unit と review tracking は durable な GitHub 状態から照合します。
+- **Ambiguous state fails closed.** identity、branch、HEAD、marker、terminal evidence が一意に確認できない場合は自動継続しません。
+- **Automatic merge is not performed.** merge は常に人間の責務です。
+
+## Safety and Control Boundaries
+
+- **Runtime Edit Policy (RF-01)** — Repository-controlled な `specs/**`、.`agent/**`、`agent/**`、`.github/**` は Task Spec から解除できない `protected paths` です。Codex / Repair の成果物として変更できず、`allowed_paths` で編集可能領域へ上書きすることはできません。
+- **Work Unit Identity Binding (RF-03)** — `spec_id`、canonical `spec_path`、`spec_sha256`、`base_branch`、`target_branch` を report、PR marker、review tracking の境界で照合します。
+- **Complete Review Semantic Context (RF-04)** — classifier と feature-gated Review Repair には、Objective から全 Task、Final Verification までの完全な semantic context を渡します。
+- **Typed Outcome / WorkUnitReport validation (RF-05)** — 境界ごとの typed Outcome と strict Schema / runtime invariant により、raw string や互換 boolean だけで配送を認可しません。
+- **Primary Result / GitHub failure notification isolation (RF-09)** — Primary Result確定後のGitHub failure notificationをsecondary effectとして扱います。Job Summaryとstructured eventを先に確定し、comment、label、Issueの通知失敗はPrimary Resultを再分類せずsecondary diagnosticとして記録します。
+
+長期的に維持する詳細な Architecture / Control Plane Contract は [Design Contracts](docs/design-contracts.md) にまとめています。
+
+## Repository Structure
 
 ```text
+agent/                 Deterministic Orchestrator and developer guide
+specs/tasks/           Human-owned Markdown Task Specs
+.agent/state/          Ephemeral runtime metadata (not durable resume state)
+.github/workflows/     Execute / delivery and asynchronous review workflows
+docs/                  Architecture and control-plane documentation
+```
+
+責務別の module 構成は [agent/README.md](agent/README.md#module-structure) を参照してください。
+
+## Current MVP Scope
+
+Implemented:
+
+- Task Spec → Codex → Scope / Validation → Pull Request
+- Task 単位の bounded repair と Delivery 側の再検証
+- asynchronous CodeRabbit review
+- semantic classification と deterministic review / policy enforcement
+- READY / FAILED / ESCALATED による human handoff
+
+Deferred or intentionally disabled:
+
+- automatic review repair — 実装経路は feature-gated で保持されていますが、現在の `review.auto_repair_enabled` は `false` です。ACTIONABLE review は人間へ handoff されます。
+- automatic merge — 実装せず、人間の判断に限定しています。
+- `.agent/state` からの durable execution resume — GitHub Actions の rerun は Task の途中から再開せず、execute を最初から再実行します。
+
+## Quick Start
+
+Python 3.11 以上を使用します。ローカルで Orchestrator の基本契約を確認するだけなら、Codex や GitHub credential は不要です。
+
+```bash
 python -m pip install -e ".[dev]"
 python -m pytest
-python -m ruff check agent
-python -m ruff format --check agent
 ```
 
-## Integration Tests
+Lint、CLI、Integration / E2E の実行方法は [Developer Guide](agent/README.md#development-setup) に分離しています。
 
-すべてプロジェクトルートから実行します。
+## Documentation
 
-### Phase 2 — Task Orchestration
+- [Orchestrator Developer Guide](agent/README.md) — Orchestrator architecture、configuration、CLI、development、testing
+- [Design Contracts](docs/design-contracts.md) — 長期維持すべき architecture / control-plane contracts
+- Integration guides:
+  [Task orchestration](agent/integration-tests/task-orchestration/README.md) ·
+  [Codex execution / Real Codex smoke](agent/integration-tests/codex-execution/README.md) ·
+  [Scope / Validation / Repair](agent/integration-tests/scope-validation-repair/README.md) ·
+  [GitHub Actions](agent/integration-tests/github-actions/README.md) ·
+  [Git / PR / Observability](agent/integration-tests/git-pr-observability/README.md) ·
+  [Review integration](agent/integration-tests/review-integration/README.md)
+- Real E2E guides:
+  [GitHub delivery E2E](agent/integration-tests/github-pr-e2e/README.md) ·
+  [GitHub review E2E](agent/integration-tests/github-review-e2e/README.md)
 
-```bash
-python agent/integration-tests/task-orchestration/run.py
-```
+各 Integration / E2E README が、必要な環境、権限、実行、証跡、cleanup の詳細を所有します。
 
-### Phase 3 — Codex Execution
+## Roadmap / Known Limitations
 
-通常のIntegration TestではFake Codexを使用し、APIコストやネットワーク依存を発生させません。
+- Automatic review repair は安全側の feature gate の内側にあり、有効化前に ReviewTrack の durable state model をさらに整理する必要があります。
+- Cycle / Review の transaction script、subprocess policy、GitHub API DTO 境界には、挙動を変えずに分割できるリファクタリング余地があります。
+- Test harness と Task Spec semantic validation は段階的に整理できますが、actual diff enforcement と fail-closed policy が現在の安全境界です。
 
-```bash
-python agent/integration-tests/codex-execution/run.py
-```
-
-### Phase 3 — Real Codex Smoke Test
-
-実Codex CLIを使用するテストはLinux環境で実行します。Windowsを使用する場合は、Windowsネイティブ環境ではなくWSL上で実行してください。
-
-デフォルトではCase 01（`01-create-file`）だけを実行します。
-
-```bash
-RUN_CODEX_SMOKE_TEST=1 python3 agent/integration-tests/codex-execution/run.py --real-codex
-```
-
-Real Codex対象の全ケースを実行する場合は、`--all-cases`を指定します。
-
-```bash
-RUN_CODEX_SMOKE_TEST=1 python3 agent/integration-tests/codex-execution/run.py --real-codex --all-cases
-```
-
-Real Codex Smoke Testには、公式Codex CLIのインストールと認証が必要です。`RUN_CODEX_SMOKE_TEST=1`が設定されていない場合、Real Codexは実行されません。
-
-### Phase 4 — Scope / Validation / Repair
-
-通常のIntegration TestではFake Codexを使用し、APIコストやネットワーク依存を発生させません。実Codex CLI smokeは実装していません。
-
-```bash
-python agent/integration-tests/scope-validation-repair/run.py
-```
-
-### Phase 5 — GitHub Actions
-
-Contract 検査は本番 `.github/workflows/agent-execute.yml` をローカルで読みます。GitHub は不要です。
-
-```bash
-python agent/integration-tests/github-actions/integration/verify_contract.py
-```
-
-実 GitHub 結合は本番 `agent-execute.yml` を push / `workflow_dispatch` します。`01-normal-success` だけ Real Codex（Secret `CODEX_API_KEY`）を使います。`gh` には **Contents: write** と **Actions: read/write** が必要です。
-
-```bash
-python agent/integration-tests/github-actions/run.py --repo OWNER/REPO
-```
-
-### Phase 6 — Git / PR / Observability
-
-通常のIntegration TestではFake CodexとFake GitHubを使用し、APIコストやネットワーク依存を発生させません。実Git（一時repository）でCommit / Push / PR / Reconciliationを検証します。Real CodexとReal GitHub Actionsは起動しません。
-
-```bash
-python agent/integration-tests/git-pr-observability/run.py
-```
-
-### Phase 5–6 — Real GitHub E2E smoke
-
-本番 `agent-execute.yml` をそのまま使い、Real Codex と Real GitHub 上で Commit / Push / PR 作成と、既存 `workflow_dispatch` による PR reuse を1シナリオで確認します。E2E専用workflowやintake例外は追加しません。Task Spec の `base_branch` は temporary branch（`e2e/phase6-*`）自身です。repository default へは commit しません。
-
-`gh` には対象repositoryについて次が必要です。
-
-- **Contents: write** — temporary base / feature branch の push と delete
-- **Pull requests: write** — PR の read / close
-- **Actions: write** — run の read / dispatch / cancel
-
-Production 側は既存 Phase 6 Manual Setup（Secret `CODEX_API_KEY`、Actions からの PR 作成許可、workflow active）があれば足しません。Harness は `CODEX_API_KEY` を読みません。
-
-```bash
-python -m pip install -r agent/integration-tests/github-pr-e2e/requirements.txt
-python agent/integration-tests/github-pr-e2e/self_test.py
-python agent/integration-tests/github-pr-e2e/run.py --repo OWNER/REPO
-```
-
-調査のため PR / branch を残す場合は `--keep-resources` を付けます。省略時は assertion 後に E2E PR を close し、target branch と source branch を delete します。詳細は `agent/integration-tests/github-pr-e2e/README.md` です。
-
-### Phase 7 — CodeRabbit Review
-
-CodeRabbit 完了待ちは `agent-execute.yml` に追加しません。別 workflow `.github/workflows/agent-review.yml` は当面 `check_run` completed と commit `status` の両方を受け、コメント系 event では起動しません。prepare は event SHA と current `pull.head.sha` が一致しない古い terminal を skip します。起動後は GitHub API から現状の PR・Checks・commit statuses・feedback を再取得し、wake-up payload は Source of Truth にしません。READY は `CODERABBIT_COMPLETED` かつ current HEAD 一致かつ未処理 ACTIONABLE なしのときだけです。feedback 0件でも COMPLETED なら READY を許可し、SKIPPED / failure family は ESCALATED です。**MVPでは自動Repairを意図的に延期し、CodeRabbitレビュー結果を人間へhandoffする。** `review.auto_repair_enabled` は `false` です。ACTIONABLE は confidence に関係なく `ESCALATED`（human handoff）になり、Codex Repair は実行しません。Repair機能は将来拡張としてfeature-gatedで保持します。prepare は repository default の Orchestrator を使い、Task Spec は `pull.head.sha` の Contents API から解決します。review job の workspace は exact `pull.head.sha` です。LLM API は unit test で mock します。
-
-```bash
-python -m pytest agent/tests/test_phase7.py agent/tests/test_review_workflow.py
-python agent/integration-tests/review-integration/run.py --production-root .
-```
-
-### Phase 7 — Real GitHub E2E
-
-本番 `agent-execute.yml` と `agent-review.yml` をそのまま使い、Real CodeRabbit、Real classifier、Real GitHub 上の Production terminal 収束を確認します。MVP では自動Repairを延期するため、Scenario A の終了条件は `READY_FOR_HUMAN`（`agent:ready`）または仕様どおりの `ESCALATED`（ACTIONABLE の human handoff を含む）です。Harness は CodeRabbit Checks を READY 判定に使いません。E2E専用workflowや Fake service は使いません。Task Spec の `base_branch` は temporary branch（`e2e/phase7-*`）自身です。repository default へは commit しません。
-
-`gh` には対象repositoryについて次が必要です。
-
-- **Contents: write** — temporary base / feature branch の push と delete
-- **Pull requests: write** — PR の read / close と Scenario B の comment
-- **Actions: write** — run の read / dispatch
-
-Production 側は既存 Phase 7 Manual Setup（Secret `CODEX_API_KEY` / `REVIEW_CLASSIFIER_API_KEY`、CodeRabbit App、`.coderabbit.yaml` の `e2e/phase7-.*`、Actions の PR 作成許可、workflow active）が必要です。Harness は Secret 値を読みません。
-
-```bash
-python -m pip install -r agent/integration-tests/github-review-e2e/requirements.txt
-python agent/integration-tests/github-review-e2e/self_test.py
-python agent/integration-tests/github-review-e2e/run.py --repo OWNER/REPO --preflight-only
-python agent/integration-tests/github-review-e2e/run.py --repo OWNER/REPO
-```
-
-調査のため PR / branch を残す場合は `--keep-resources` を付けます。省略時は assertion 後に E2E PR を close し、target branch と source branch を delete します。詳細は `agent/integration-tests/github-review-e2e/README.md` です。
-
-## Spec / state CLIs
-
-```text
-python agent/scripts/parse-spec.py specs/tasks/example-task.md
-python agent/scripts/validate-spec.py specs/tasks/example-task.md
-python agent/scripts/init-state.py --spec specs/tasks/example-task.md
-python agent/scripts/update-state.py --task-id phase2-step2 --to RUNNING
-python agent/scripts/select-task.py --spec specs/tasks/example-task.md
-python agent/scripts/run-codex.py --spec specs/tasks/example-task.md --task task-1
-python agent/scripts/check-scope.py --spec specs/tasks/example-task.md
-python agent/scripts/run-validation.py --spec specs/tasks/example-task.md --task task-1
-python agent/scripts/run-task.py --spec specs/tasks/example-task.md
-python agent/scripts/run-work-unit.py --spec specs/tasks/example-task.md --report-dir /tmp/agent-report
-python agent/scripts/deliver.py --spec specs/tasks/example-task.md --report-dir /tmp/agent-report
-python agent/scripts/prepare-intake.py --event-name workflow_dispatch --ref-name main --sha HEAD --spec-path specs/tasks/example-task.md
-python agent/scripts/prepare-execute.py --spec specs/tasks/example-task.md
-python agent/scripts/prepare-review.py --event-path /tmp/event.json --repository OWNER/REPO
-python agent/scripts/run-review.py --pull-number 1 --head-sha HEAD --spec specs/tasks/example-task.md
-```
-
-GitHub Actions は `.github/workflows/agent-execute.yml` と `.github/workflows/agent-review.yml` です。`specs/tasks/**/*.md` の push、または `workflow_dispatch` の `spec_path` 入力で起動します。Invalid Spec は workflow を FAIL します。feature branch（spec の `base_branch` 以外）への push は SUCCESS し execute を skip します。同一 `task_id` は execute 完了まで再 push しない運用です。
-
-execute job（`contents: read`）は checkout → Python / Node → 依存 install → `openai/codex-action` による sandbox bootstrap → `run-work-unit.py` の順です。Action は prompt なしで GitHub-hosted runner 上の `workspace-write` sandbox を通す準備だけをし、Orchestrator の代替にはしません。リポジトリ Secret `CODEX_API_KEY` は execute job の Orchestrator step にだけ渡し、Action と deliver job には渡しません。
-
-deliver job（`contents: write` / `pull-requests: write` / `issues: write`）は report と Spec の照合、`patch_sha256`、既存 PR / branch の Reconciliation、`HEAD == base_sha`、clean tree、patch 適用、実差分の Scope（`.agent/state/**` を除外しない）、manifest、Final Verification の順で、すべて通過したときだけ Commit / Push / PR を行います。Codex は Git write を実行しません。実行中の Execution State は runner 上で ephemeral です。workflow 再実行は Task 途中から再開せず、Codex 作業は最初からやり直します。deliver は既存 PR を **同一 work unit**（`spec_id` / target branch / base branch と PR marker）と確認できたときだけ再利用します。reuse 時は patch 再適用も Final Verification 再実行もしません。新規 PR を作っていないため `PR_CREATED` event も出しません（`DeliveryResult.outcome` は CLI 互換のため `PR_CREATED` のままです）。同じ branch の PR があるだけでは再利用せず Escalate します。`.agent/state/*.json` は Resume State ではなく、MVP では Git へ commit しません。Codex / patch が `.agent/state/**` を変更した場合は Scope Violation です。
-
-## Manual setup required
-
-Phase 6 の実 GitHub 実行には人間側の設定が必要です。
-
-- **GitHub Secrets**: Repository Secret `CODEX_API_KEY`（execute の Orchestrator step のみ）
-- **GitHub Secrets**: Repository Secret `AGENT_PR_PAT`（fine-grained PAT。deliver の `create_pull()` のみ）。PAT 所有者が PR author になり、手動 `@coderabbitai` なしで CodeRabbit auto review が発火する。commit / push、既存 PR 検索・reconciliation、label、comment は `GITHUB_TOKEN`。Codex / Review Classifier / execute / review job には渡さない
-- **PAT 権限**: 対象 repository の Pull requests: Read and write。Contents: Read が必要な場合がある。Workflows write は付けない。PAT 所有者は CodeRabbit の auto review 対象（seat / 対象条件）を満たすこと
-- **Actions permissions**: workflow は default `contents: read`。deliver job だけ `contents: write` / `pull-requests: write` / `issues: write`
-- **branch protection**: base branch の protection は維持してよい。feature branch への Orchestrator push を妨げないこと。force push は使わない
-- labels: `agent:review` / `agent:ready` / `agent:escalated` / `agent:failed` は exclusive。Deliver は PR 作成時に `agent:review` を付ける。review が current HEAD で収束したときだけ `agent:ready`。`agent:running` は execute に write を足さないため適用しない
-- **Codex authentication**: `CODEX_API_KEY` のみ。deliver / Git / Validation へは渡さない
-- **optional notification target**: `agent/config.json` の `notification.mention`。未設定時にユーザー名を生成しない
-
-Phase 7 の実 GitHub 実行には追加の人間側設定が必要です。
-
-- **CodeRabbit GitHub App**: 対象 repository に CodeRabbit をインストールし、PR へ review comment を投稿できる状態にする
-- **CodeRabbit auto review**: `.coderabbit.yaml` の `reviews.auto_review.enabled: true`。Orchestrator は ready PR を作るので `drafts: false`。Draft 運用に変えるときは `drafts: true` も必要
-- **CodeRabbit incremental review**: `auto_incremental_review: true`。repair push の再レビューが止まると Phase 7 ループは収束しない。Organization / UI 側で上書きしないこと
-- **CodeRabbit auto-pause**: `auto_pause_after_reviewed_commits` は 0（無制限）にしない。`1 + review_attempt_limit` 以上を維持する（現行は 5、limit は 3）
-- **CodeRabbit base branches**: `.coderabbit.yaml` は repository default（`^main$`）と Phase 7 E2E isolated base（`e2e/phase7-.*`）を明示する。空配列は default のみになり、`github-review-e2e` は `ENVIRONMENT_BLOCKER` で止まる。非空 list は CodeRabbit の implicit default を置き換えるので `main` を残す
-- **CodeRabbit actor**: テスト PR の GitHub event で実際の `sender.login` / `actor.login` を確認し、その値だけを `agent/config.json` の `coderabbit.actor` に入れる。bot 名を推測で確定しない。識別ロジックへ bot 名を hard-code しない。`agent-review.yml` の `openai/codex-action` は `allow-bots: true` を使わず、prepare がこの actor を `allow-bot-users` へ渡す（sandbox bootstrap のみ。review prompt は渡さない）
-- **CodeRabbit terminal identity**: `coderabbit.check_app_slug` と `coderabbit.status_context` も実 check / commit status から確認して入れる。Checks と commit statuses の両方を再取得し、live COMPLETED/SKIPPED payload で transport をロックするまではどちらも購読する。コメント本文は terminal 判定に使わない
-- **CodeRabbit review status**: `.coderabbit.yaml` の `reviews.review_status`、`reviews.review_progress`、`reviews.commit_status` を有効にする。Checks と commit status の dual wake-up を観測するため明示する。コメント本文は terminal 判定に使わない
-- **CodeRabbit Autofix**: 使わない。`.coderabbit.yaml` で `reviews.finishing_touches.autofix.enabled: false`、`simplify.enabled: false`、`request_changes_workflow: false`。MVP の修正判断は人間。`review.auto_repair_enabled: true` のときだけ Classifier → Policy → Codex Repair
-- **CodeRabbit PR summary**: PR 本文（work-unit marker）を書き換えない。`high_level_summary: false` と `high_level_summary_in_walkthrough: true`
-- **GitHub Secrets**: Repository Secret `REVIEW_CLASSIFIER_API_KEY`（`agent-review.yml` の review orchestrator step のみ）。CodeRabbit 用ではなく Semantic Review Classifier 用。`CODEX_API_KEY` と共有しない。prepare job と execute/deliver には渡さない
-- **Actions permissions**: `agent-review.yml` は default `contents: read`。prepare は `contents: read` / `pull-requests: read`（Checks / Statuses API は呼ばない）。review job は `contents: write` / `pull-requests: write` / `issues: write` / `checks: read` / `statuses: read`（current HEAD の Check Run と commit status の再取得）。`checks: write` と `statuses: write` は付けない。`pull_request_target` は使わない
-- **Allow GitHub Actions to write to feature branches**: review repair の commit/push が branch protection で拒否されないこと。force push / amend / rebase は使わない
-- labels: Deliver は PR 作成時に `agent:review` を適用する。CodeRabbit が current HEAD で `CODERABBIT_COMPLETED` かつ未処理 ACTIONABLE がないときだけ `agent:ready`。`CODERABBIT_SKIPPED` / failure family、ACTIONABLE（MVP deferred repair）、限界・衝突・uncertain は `agent:escalated`、再試行可能な障害は `agent:failed`。exclusive status を重ねない
-- **Merge**: 自動 merge しない。Human が PR を merge する
-- **Classifier model**: `agent/config.json` の `review.classifier_model` は OpenAI Structured Outputs の snapshot `gpt-5.4-nano-2026-03-17` を pin する。架空の model 名は使わない
-
-Codex CLI は公式 `@openai/codex@0.147.0` を pin します。本番の API 認証は Orchestrator が `CODEX_API_KEY` を Codex subprocess にだけ渡す経路です。Action の placeholder `openai-api-key` は sandbox bootstrap 用で、この認証経路ではありません。MVP ではモデルも `agent/config.json` の `codex.model`で Repository 側に明示固定し、ローカルと CI で同じ値を使います。`~/.codex` などのユーザー設定や CLI 暗黙デフォルトには依存しません。
+詳細なリファクタリング履歴や管理項目は README へ複製せず、実装と専用の管理資料で扱います。
