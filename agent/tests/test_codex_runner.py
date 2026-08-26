@@ -16,10 +16,13 @@ from agent.codex_runner import (
     build_codex_command,
     build_codex_diagnostic,
     build_codex_env,
+    build_codex_resume_command,
     build_implementation_prompt,
     build_post_codex_diagnostic,
     detach_codex_api_key,
     extract_jsonl_error,
+    extract_thread_id,
+    normalize_codex_thread_id,
     redact_secrets,
     resolve_task,
     run_codex,
@@ -42,6 +45,23 @@ def _last_message_path(command: list[str]) -> Path:
     return Path(command[command.index("--output-last-message") + 1])
 
 
+def _assert_resume_command(command: list[str], *, thread_id: str) -> None:
+    assert command[1:4] == ["exec", "resume", "--skip-git-repo-check"]
+    session_at = command.index(thread_id)
+    skip_at = command.index("--skip-git-repo-check")
+    assert skip_at < session_at
+    assert command[session_at - 1] != "resume"
+    assert "--json" in command[:session_at]
+    assert "--output-last-message" in command[:session_at]
+    assert "--ignore-user-config" in command[:session_at]
+    assert "--sandbox" not in command
+    assert "-s" not in command
+    sandbox_override = command[command.index("-c") + 1]
+    assert sandbox_override == 'sandbox_mode="workspace-write"'
+    assert command[-2] == thread_id
+    assert command[-1] == "-"
+
+
 def test_command_uses_official_exec_and_workspace_write(tmp_path: Path) -> None:
     command = build_codex_command(last_message_path=tmp_path / "last.txt")
     assert command[0] == "codex"
@@ -53,6 +73,50 @@ def test_command_uses_official_exec_and_workspace_write(tmp_path: Path) -> None:
     assert "--ignore-user-config" in command
     assert "--full-auto" not in command
     assert command[-1] == "-"
+    assert "resume" not in command
+
+
+def test_command_resumes_explicit_thread_id(tmp_path: Path) -> None:
+    thread_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    command = build_codex_resume_command(
+        last_message_path=tmp_path / "last.txt",
+        thread_id=thread_id,
+    )
+    _assert_resume_command(command, thread_id=thread_id)
+    first = build_codex_command(last_message_path=tmp_path / "last.txt")
+    assert command[: len(first)] != first
+    assert "--sandbox" in first
+    assert "resume" not in first
+
+
+def test_command_rejects_invalid_thread_id(tmp_path: Path) -> None:
+    with pytest.raises(AgentError) as exc_info:
+        build_codex_resume_command(
+            last_message_path=tmp_path / "last.txt",
+            thread_id="not a valid id; rm -rf /",
+        )
+    assert exc_info.value.code == "INVALID_THREAD_ID"
+    assert normalize_codex_thread_id("not a valid id") is None
+    assert extract_thread_id('{"type":"thread.started","thread_id":"bad id"}') is None
+
+
+def test_resume_command_adds_model_and_rejects_unsupported_sandbox(tmp_path: Path) -> None:
+    thread_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    config = replace(load_config().codex, model="gpt-5.4")
+    command = build_codex_resume_command(
+        last_message_path=tmp_path / "last.txt",
+        thread_id=thread_id,
+        config=config,
+    )
+    assert command[command.index("--model") + 1] == "gpt-5.4"
+    assert command.index("--model") < command.index(thread_id)
+    with pytest.raises(AgentError) as exc_info:
+        build_codex_resume_command(
+            last_message_path=tmp_path / "last.txt",
+            thread_id=thread_id,
+            config=replace(load_config().codex, sandbox="danger-full-access"),
+        )
+    assert exc_info.value.code == "UNSUPPORTED_SANDBOX"
 
 
 def test_command_adds_model_when_configured(tmp_path: Path) -> None:
@@ -223,6 +287,64 @@ def test_mock_codex_failure_propagates_exit_code(capsys: pytest.CaptureFixture[s
     assert emitted["error"] == "sandbox denied"
 
 
+def test_run_codex_captures_thread_id_on_failure() -> None:
+    spec, task = _spec_and_task()
+    thread_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    stdout = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": thread_id}),
+            json.dumps(
+                {
+                    "type": "error",
+                    "message": "stream disconnected before completion",
+                }
+            ),
+        ]
+    )
+
+    def executor(command: list[str], **_kwargs: object) -> ProcessResult:
+        assert "resume" not in command
+        return ProcessResult(1, stdout, "")
+
+    result = run_codex(spec, task, repo_root=REPO_ROOT, env={"PATH": "/bin"}, executor=executor)
+    assert result.exit_code == 1
+    assert result.thread_id == thread_id
+    assert result.metadata["thread_id"] == thread_id
+    assert result.to_json_dict()["thread_id"] == thread_id
+
+
+def test_run_codex_resume_uses_same_thread() -> None:
+    spec, task = _spec_and_task()
+    thread_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    captured: dict[str, object] = {}
+
+    def executor(command: list[str], *, stdin: str, **_kwargs: object) -> ProcessResult:
+        captured["command"] = command
+        captured["stdin"] = stdin
+        _last_message_path(command).write_text("continued\n", encoding="utf-8")
+        return ProcessResult(
+            0,
+            json.dumps({"type": "thread.started", "thread_id": thread_id}),
+            "",
+        )
+
+    result = run_codex(
+        spec,
+        task,
+        repo_root=REPO_ROOT,
+        env={"PATH": "/bin"},
+        executor=executor,
+        prompt="continue the interrupted turn",
+        thread_id=thread_id,
+    )
+    command = captured["command"]
+    assert isinstance(command, list)
+    _assert_resume_command(command, thread_id=thread_id)
+    assert captured["stdin"] == "continue the interrupted turn"
+    assert result.thread_id == thread_id
+    assert result.exit_code == 0
+
+
 def test_jsonl_error_is_preferred_over_stderr() -> None:
     stdout = "\n".join(
         [
@@ -245,6 +367,22 @@ def test_jsonl_error_is_preferred_over_stderr() -> None:
     assert diagnostic["error_source"] == "jsonl"
     assert diagnostic["error"] == "landlock: sandbox setup failed"
     assert extract_jsonl_error(stdout) == "landlock: sandbox setup failed"
+
+
+def test_extract_thread_id_prefers_thread_started() -> None:
+    stdout = "\n".join(
+        [
+            '{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}',
+            '{"type":"turn.started"}',
+            '{"type":"error","message":"stream disconnected before completion",'
+            '"thread_id":"ffffffff-81c0-7800-8aa1-bbab2a035a53"}',
+        ]
+    )
+    assert extract_thread_id(stdout) == "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    nested = json.dumps(
+        {"payload": {"type": "thread.started", "thread_id": "0199bbbb-81c0-7800-8aa1-bbab2a035a53"}}
+    )
+    assert extract_thread_id(nested) == "0199bbbb-81c0-7800-8aa1-bbab2a035a53"
 
 
 def test_diagnostic_redacts_secrets_and_bounds_output() -> None:

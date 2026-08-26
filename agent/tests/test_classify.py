@@ -5,6 +5,7 @@ from agent.classify import (
     classify_codex_failure,
     classify_output,
     classify_validation,
+    is_codex_transport_error,
 )
 from agent.repair import can_attempt_repair
 from agent.validation import ValidationRecord
@@ -90,6 +91,43 @@ def test_codex_auth_failure_is_environment_failure() -> None:
         api_key_present=False,
     )
     assert missing_key is FailureClass.ENVIRONMENT_FAILURE
+
+
+def test_codex_stream_disconnect_is_environment_failure() -> None:
+    disconnected = classify_output(
+        stdout='{"type":"error","message":"stream disconnected before completion"}',
+        stderr="",
+        binary="codex",
+        exit_code=1,
+    )
+    assert disconnected is FailureClass.ENVIRONMENT_FAILURE
+    assert (
+        classify_codex_failure(
+            stdout="",
+            stderr="stream disconnected before completion: Transport error: network error",
+            exit_code=1,
+        )
+        is FailureClass.ENVIRONMENT_FAILURE
+    )
+
+
+def test_is_codex_transport_error_only_matches_stream_disconnect() -> None:
+    assert is_codex_transport_error(
+        stdout='{"type":"error","message":"stream disconnected before completion"}',
+        stderr="",
+    )
+    assert is_codex_transport_error(
+        stdout="",
+        stderr="stream disconnected before completion: Transport error: network error",
+    )
+    assert not is_codex_transport_error(stdout="", stderr="401 Unauthorized")
+    assert not is_codex_transport_error(
+        stdout="stream disconnected before completion",
+        stderr="401 Unauthorized",
+    )
+    assert not is_codex_transport_error(stdout="", stderr="Missing bearer token")
+    assert not is_codex_transport_error(stdout="", stderr="sandbox denied")
+    assert not is_codex_transport_error(stdout="", stderr="SCOPE_VIOLATION: specs/x.md")
 
 
 def test_escalation_classification() -> None:

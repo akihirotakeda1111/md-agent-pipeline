@@ -10,7 +10,12 @@ from pathlib import Path
 import pytest
 from agent.codex_runner import ProcessResult
 from agent.config import load_config
-from agent.cycle import run_final_verification, run_task_cycle
+from agent.cycle import (
+    CODEX_TRANSPORT_RETRY_LIMIT,
+    CODEX_TRANSPORT_RETRY_MAX,
+    run_final_verification,
+    run_task_cycle,
+)
 from agent.errors import AgentError
 from agent.gitutil import capture_snapshot, collect_changes
 from agent.spec import parse_spec
@@ -176,6 +181,21 @@ def _write_ok(cwd: str) -> None:
     dest = Path(cwd) / "src" / "app.py"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text("ok\n", encoding="utf-8")
+
+
+def _stream_disconnect_output(
+    thread_id: str | None = "0199a213-81c0-7800-8aa1-bbab2a035a53",
+) -> str:
+    events = []
+    if thread_id is not None:
+        events.append({"type": "thread.started", "thread_id": thread_id})
+    events.append(
+        {
+            "type": "error",
+            "message": "stream disconnected before completion: Transport error: network error",
+        }
+    )
+    return "".join(json.dumps(event) + "\n" for event in events)
 
 
 def _codex_count(events: list[tuple[str, dict[str, str]]]) -> int:
@@ -604,3 +624,228 @@ def test_codex_401_does_not_enter_validation_or_repair(
     assert result.repair_attempts == 0
     assert calls["n"] == 1
     assert result.message == "codex exited non-zero"
+
+
+def test_codex_transport_error_retries_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    sleeps: list[float] = []
+    monkeypatch.setattr("agent.cycle.time.sleep", sleeps.append)
+    monkeypatch.setattr("agent.cycle.random.uniform", lambda _low, _high: 4.0)
+    thread_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    commands: list[list[str]] = []
+    prompts: list[str] = []
+
+    def executor(command: list[str], *, cwd: str, stdin: str, **_kwargs: object) -> ProcessResult:
+        commands.append(list(command))
+        prompts.append(stdin)
+        if len(commands) == 1:
+            dest = Path(cwd) / "src" / "app.py"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("partial\n", encoding="utf-8")
+            return ProcessResult(1, _stream_disconnect_output(thread_id), "")
+        _write_ok(cwd)
+        return ProcessResult(0, json.dumps({"type": "thread.started", "thread_id": thread_id}), "")
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "TASK_COMPLETED"
+    assert result.repair_attempts == 0
+    assert result.validations
+    assert len(commands) == 2
+    assert "resume" not in commands[0]
+    assert "--sandbox" in commands[0]
+    assert commands[1][1:4] == ["exec", "resume", "--skip-git-repo-check"]
+    assert commands[1][-2] == thread_id
+    assert "--sandbox" not in commands[1]
+    assert "-s" not in commands[1]
+    assert "--json" in commands[1]
+    assert "--output-last-message" in commands[1]
+    assert "implementation engine" in prompts[0]
+    assert "stream disconnect" in prompts[1]
+    assert "implementation engine" not in prompts[1]
+    assert sleeps == [4.0]
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "ok\n"
+
+
+def test_codex_transport_retry_limit_is_environment_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    sleeps: list[float] = []
+    monkeypatch.setattr("agent.cycle.time.sleep", sleeps.append)
+    monkeypatch.setattr("agent.cycle.random.uniform", lambda _low, _high: 1.0)
+    calls = {"n": 0}
+
+    def executor(*_args: object, cwd: str, **_kwargs: object) -> ProcessResult:
+        calls["n"] += 1
+        dest = Path(cwd) / "src" / "app.py"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("partial\n", encoding="utf-8")
+        return ProcessResult(1, _stream_disconnect_output(), "")
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "FAILED"
+    assert result.failure_class is not None
+    assert result.failure_class.value == "ENVIRONMENT_FAILURE"
+    assert result.code == CODEX_TRANSPORT_RETRY_LIMIT
+    assert result.message == "codex transport retry limit reached"
+    assert result.repair_attempts == 0
+    assert result.validations == []
+    assert calls["n"] == 1 + CODEX_TRANSPORT_RETRY_MAX
+    assert len(sleeps) == CODEX_TRANSPORT_RETRY_MAX
+
+
+def test_codex_401_does_not_retry_even_with_stream_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    sleeps: list[float] = []
+    monkeypatch.setattr("agent.cycle.time.sleep", sleeps.append)
+    calls = {"n": 0}
+
+    def executor(*_args: object, cwd: str, **_kwargs: object) -> ProcessResult:
+        calls["n"] += 1
+        _write_ok(cwd)
+        return ProcessResult(
+            1,
+            _stream_disconnect_output(),
+            "401 Unauthorized",
+        )
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "FAILED"
+    assert result.failure_class is not None
+    assert result.failure_class.value == "ENVIRONMENT_FAILURE"
+    assert result.repair_attempts == 0
+    assert result.validations == []
+    assert calls["n"] == 1
+    assert sleeps == []
+    assert result.message == "codex exited non-zero"
+
+
+def test_scope_violation_does_not_retry_transport_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    sleeps: list[float] = []
+    monkeypatch.setattr("agent.cycle.time.sleep", sleeps.append)
+    calls = {"n": 0}
+
+    def executor(*_args: object, cwd: str, **_kwargs: object) -> ProcessResult:
+        calls["n"] += 1
+        dest = Path(cwd) / "specs" / "leaked.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("nope\n", encoding="utf-8")
+        return ProcessResult(1, _stream_disconnect_output(), "")
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "SCOPE_VIOLATION"
+    assert result.state.state is ExecutionStatus.SCOPE_VIOLATION
+    assert result.scope is not None
+    assert "specs/leaked.md" in result.scope.violation_paths
+    assert result.repair_attempts == 0
+    assert calls["n"] == 1
+    assert sleeps == []
+
+
+def test_codex_cli_usage_error_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    sleeps: list[float] = []
+    monkeypatch.setattr("agent.cycle.time.sleep", sleeps.append)
+    calls = {"n": 0}
+
+    def executor(*_args: object, cwd: str, **_kwargs: object) -> ProcessResult:
+        calls["n"] += 1
+        _write_ok(cwd)
+        return ProcessResult(
+            2,
+            "",
+            "error: unexpected argument '--sandbox' found\n\nUsage: codex exec resume [OPTIONS]",
+        )
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "ESCALATED"
+    assert result.failure_class is not None
+    assert result.failure_class.value == "ESCALATION_REQUIRED"
+    assert result.repair_attempts == 0
+    assert result.validations == []
+    assert calls["n"] == 1
+    assert sleeps == []
+    assert result.message == "codex exited non-zero"
+
+
+def test_resume_cli_usage_error_does_not_continue_transport_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    sleeps: list[float] = []
+    monkeypatch.setattr("agent.cycle.time.sleep", sleeps.append)
+    monkeypatch.setattr("agent.cycle.random.uniform", lambda _low, _high: 1.0)
+    commands: list[list[str]] = []
+
+    def executor(command: list[str], *, cwd: str, **_kwargs: object) -> ProcessResult:
+        commands.append(list(command))
+        dest = Path(cwd) / "src" / "app.py"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("partial\n", encoding="utf-8")
+        if "resume" not in command:
+            return ProcessResult(1, _stream_disconnect_output(), "")
+        return ProcessResult(2, "", "error: unexpected argument '--sandbox' found")
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "ESCALATED"
+    assert result.failure_class is not None
+    assert result.failure_class.value == "ESCALATION_REQUIRED"
+    assert result.code is None
+    assert result.message == "codex exited non-zero"
+    assert result.repair_attempts == 0
+    assert len(commands) == 2
+    assert "resume" not in commands[0]
+    assert commands[1][1:4] == ["exec", "resume", "--skip-git-repo-check"]
+    assert "--sandbox" not in commands[1]
+    assert sleeps == [1.0]
