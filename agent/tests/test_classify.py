@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from agent.classify import FailureClass, classify_output, classify_validation
+from agent.classify import (
+    FailureClass,
+    classify_codex_failure,
+    classify_output,
+    classify_validation,
+)
 from agent.repair import can_attempt_repair
 from agent.validation import ValidationRecord
 
@@ -61,6 +66,30 @@ def test_file_not_found_error_is_repairable_not_environment() -> None:
         classify_output(stdout="", stderr=stderr, binary="python", exit_code=1)
         is FailureClass.AGENT_REPAIRABLE
     )
+
+
+def test_codex_auth_failure_is_environment_failure() -> None:
+    unauthorized = classify_output(
+        stdout="",
+        stderr="Error: 401 Unauthorized",
+        binary="codex",
+        exit_code=1,
+    )
+    assert unauthorized is FailureClass.ENVIRONMENT_FAILURE
+    missing_bearer = classify_output(
+        stdout="",
+        stderr="Missing bearer token",
+        binary="codex",
+        exit_code=1,
+    )
+    assert missing_bearer is FailureClass.ENVIRONMENT_FAILURE
+    missing_key = classify_codex_failure(
+        stdout="",
+        stderr="",
+        exit_code=1,
+        api_key_present=False,
+    )
+    assert missing_key is FailureClass.ENVIRONMENT_FAILURE
 
 
 def test_escalation_classification() -> None:

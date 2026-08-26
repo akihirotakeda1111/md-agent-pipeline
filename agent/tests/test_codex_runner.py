@@ -144,6 +144,18 @@ def test_detach_codex_api_key_scrubs_process_env(monkeypatch: pytest.MonkeyPatch
     assert "CODEX_API_KEY" not in os.environ
 
 
+def test_detach_codex_api_key_copies_source_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODEX_API_KEY", "from-process")
+    source = {"PATH": "/bin", "CODEX_API_KEY": "from-mapping"}
+    rest, key = detach_codex_api_key(source)
+    assert source["CODEX_API_KEY"] == "from-mapping"
+    assert rest is not None
+    assert "CODEX_API_KEY" not in rest
+    assert rest["PATH"] == "/bin"
+    assert key == "from-mapping"
+    assert "CODEX_API_KEY" not in os.environ
+
+
 def test_secret_redaction() -> None:
     assert redact_secrets("token=codex-secret done", ["codex-secret"]) == "token=[REDACTED] done"
 

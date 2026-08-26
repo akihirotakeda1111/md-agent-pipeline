@@ -15,6 +15,7 @@ from agent.errors import AgentError
 from agent.gitutil import capture_snapshot, collect_changes
 from agent.spec import parse_spec
 from agent.state import ExecutionStatus, new_execution_state
+from agent.workunit import run_work_unit
 
 PYTHON_COMMAND = Path(sys.executable).name
 
@@ -68,11 +69,31 @@ Create src/app.py with ok.
 {python_command} check_app.py
 ```
 
-# Final Verification
+{extra_tasks}# Final Verification
 
 ```text
 {python_command} check_app.py
 ```
+"""
+
+TASK_2_BLOCK = """## task-2: Write extra
+
+depends_on: task-1
+
+### Requirement
+
+Create src/extra.py with ok.
+
+### Acceptance Criteria
+
+- File exists.
+
+### Validation
+
+```text
+{python_command} check_extra.py
+```
+
 """
 
 
@@ -98,12 +119,44 @@ def _init_repo(tmp_path: Path, *, limit: int = 2) -> tuple[Path, Path]:
     )
     spec_path = repo / "spec.md"
     spec_path.write_text(
-        SPEC_TEMPLATE.format(limit=limit, python_command=PYTHON_COMMAND),
+        SPEC_TEMPLATE.format(limit=limit, python_command=PYTHON_COMMAND, extra_tasks=""),
         encoding="utf-8",
     )
     _git(repo, "add", "check_app.py", "spec.md")
     _git(repo, "commit", "-m", "init")
     return repo, spec_path
+
+
+def _init_two_task_repo(tmp_path: Path, *, limit: int = 2) -> tuple[Path, Path]:
+    repo, root_spec = _init_repo(tmp_path, limit=limit)
+    spec_dir = repo / "specs" / "tasks"
+    spec_dir.mkdir(parents=True)
+    spec_path = spec_dir / "cycle-demo.md"
+    (repo / "check_extra.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "path = Path('src/extra.py')\n"
+        "sys.exit(0 if path.is_file() and path.read_text() == 'ok\\n' else 1)\n",
+        encoding="utf-8",
+    )
+    spec_path.write_text(
+        SPEC_TEMPLATE.format(
+            limit=limit,
+            python_command=PYTHON_COMMAND,
+            extra_tasks=TASK_2_BLOCK.format(python_command=PYTHON_COMMAND),
+        ),
+        encoding="utf-8",
+    )
+    root_spec.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "two tasks")
+    return repo, spec_path
+
+
+def _write_extra(cwd: str) -> None:
+    dest = Path(cwd) / "src" / "extra.py"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("ok\n", encoding="utf-8")
 
 
 def _env() -> dict[str, str]:
@@ -436,3 +489,118 @@ def test_cycle_gives_codex_key_only_to_codex(
     assert validation_envs
     assert all("CODEX_API_KEY" not in env for env in git_envs)
     assert all("CODEX_API_KEY" not in env for env in validation_envs)
+
+
+def test_direct_cycle_acquires_key_without_mutating_caller_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "from-process")
+    caller_env = {**_env(), "CODEX_API_KEY": "from-mapping"}
+    seen: dict[str, dict[str, str]] = {}
+
+    def executor(*_args: object, cwd: str, env: dict[str, str], **_kwargs: object) -> ProcessResult:
+        seen["codex"] = dict(env)
+        _write_ok(cwd)
+        return ProcessResult(0, "done", "")
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=caller_env,
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "TASK_COMPLETED"
+    assert caller_env["CODEX_API_KEY"] == "from-mapping"
+    assert seen["codex"]["CODEX_API_KEY"] == "from-mapping"
+    assert "CODEX_API_KEY" not in os.environ
+
+
+def test_work_unit_passes_codex_key_to_every_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_two_task_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    seen: list[dict[str, str]] = []
+
+    def executor(*_args: object, cwd: str, env: dict[str, str], **_kwargs: object) -> ProcessResult:
+        seen.append(dict(env))
+        if len(seen) == 1:
+            _write_ok(cwd)
+        else:
+            _write_extra(cwd)
+        return ProcessResult(0, "done", "")
+
+    report = run_work_unit(
+        spec_path,
+        repo_root=repo,
+        report_dir=tmp_path / "out",
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert report.outcome == "FINAL_VERIFICATION_PASSED"
+    assert len(seen) == 2
+    assert all(item.get("CODEX_API_KEY") == "codex-secret" for item in seen)
+    assert "CODEX_API_KEY" not in os.environ
+
+
+def test_work_unit_detects_later_codex_nonzero_despite_prior_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_two_task_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    calls = {"n": 0}
+
+    def executor(*_args: object, cwd: str, **_kwargs: object) -> ProcessResult:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            _write_ok(cwd)
+            return ProcessResult(0, "done", "")
+        return ProcessResult(1, "", "codex crashed")
+
+    report = run_work_unit(
+        spec_path,
+        repo_root=repo,
+        report_dir=tmp_path / "out",
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert report.outcome == "ESCALATED"
+    assert report.failure_class is not None
+    assert report.failure_class.value == "ESCALATION_REQUIRED"
+    assert report.completed_tasks == ("task-1",)
+    assert report.current_task == "task-2"
+    assert report.message == "codex exited non-zero"
+    assert calls["n"] == 2
+    assert report.validation_results == (f"{PYTHON_COMMAND} check_app.py",)
+
+
+def test_codex_401_does_not_enter_validation_or_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, spec_path = _init_repo(tmp_path)
+    monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+    calls = {"n": 0}
+
+    def executor(*_args: object, cwd: str, **_kwargs: object) -> ProcessResult:
+        calls["n"] += 1
+        _write_ok(cwd)
+        return ProcessResult(1, "", "401 Unauthorized")
+
+    result = run_task_cycle(
+        spec_path,
+        repo_root=repo,
+        env=_env(),
+        executor=executor,
+        persist_state=False,
+    )
+    assert result.outcome == "FAILED"
+    assert result.failure_class is not None
+    assert result.failure_class.value == "ENVIRONMENT_FAILURE"
+    assert result.validations == []
+    assert result.repair_attempts == 0
+    assert calls["n"] == 1
+    assert result.message == "codex exited non-zero"
