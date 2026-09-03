@@ -34,10 +34,11 @@
 #   does not prevent the remaining run from re-fetching current feedback.
 #
 # Codex:
-# - openai/codex-action is sandbox bootstrap only. It does not receive the
-#   review prompt. Repair still runs Review Orchestrator → Codex Runner →
-#   `codex exec`. allow-bot-users is the configured CodeRabbit actor from
-#   agent/config.json via prepare; allow-bots is never true.
+# - Repair runs Review Orchestrator → Codex Runner → `codex exec`.
+# - Only the Codex subprocess runs as codex-agent. The Review Orchestrator keeps
+#   GitHub operations under the runner user and never passes its tokens to Codex.
+# - app/ is writable by codex-agent; .git stays runner-owned and read-only.
+# - `workspace-write` remains the independent Codex CLI sandbox boundary.
 #
 # Permissions (GITHUB_TOKEN, least privilege):
 # - workflow default: contents: read (checkout of the trusted default branch).
@@ -52,7 +53,9 @@
 # - Codex subprocess never receives GITHUB_TOKEN or AGENT_PR_PAT.
 #
 # Official references:
-# - https://github.com/openai/codex-action
+# - https://learn.chatgpt.com/ja-JP/docs/github-action
+# - https://learn.chatgpt.com/ja-JP/docs/non-interactive-mode
+# - https://learn.chatgpt.com/ja-JP/docs/sandboxing
 # - https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows
 # - https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run
 # - https://docs.github.com/en/webhooks/webhook-events-and-payloads#status
@@ -92,7 +95,6 @@ jobs:
       spec_id: ${{ steps.gate.outputs.spec_id }}
       spec_path: ${{ steps.gate.outputs.spec_path }}
       reason: ${{ steps.gate.outputs.reason }}
-      coderabbit_actor: ${{ steps.gate.outputs.coderabbit_actor }}
     steps:
       - name: Checkout trusted orchestrator
         uses: actions/checkout@v7
@@ -163,25 +165,47 @@ jobs:
           node-version: "20"
 
       - name: Install pinned Codex CLI
-        id: codex-cli
         run: |
           PKG=$(python -c "from agent.config import load_config; c=load_config(); print(f'{c.codex.package}@{c.codex.version}')")
-          VER=$(python -c "from agent.config import load_config; print(load_config().codex.version)")
           npm install -g "$PKG"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Bootstrap Codex sandbox
-        uses: openai/codex-action@v1
-        with:
-          openai-api-key: unused-bootstrap-placeholder
-          sandbox: workspace-write
-          safety-strategy: drop-sudo
-          codex-version: ${{ steps.codex-cli.outputs.version }}
-          allow-bot-users: ${{ needs.prepare.outputs.coderabbit_actor }}
+      - name: Prepare dedicated Codex user and sandbox
+        run: |
+          sudo bash "${{ runner.temp }}/orchestrator/agent/scripts/prepare-codex-user.sh" \
+            --workspace "${{ github.workspace }}" \
+            --writable-path "${{ github.workspace }}/app" \
+            --temp-root "${{ runner.temp }}/codex-agent"
+
+      # Extension point: add toolchain setup steps here. Setup actions that add
+      # shared executable directories to GITHUB_PATH are inherited by Codex;
+      # per-user caches should be installed under /home/codex-agent.
+      - name: Verify dedicated Codex runtime
+        run: |
+          CODEX_BIN=$(command -v codex)
+          CODEX_ENV=(env PATH="$PATH" HOME=/home/codex-agent TMPDIR="${{ runner.temp }}/codex-agent")
+          test "$(sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" whoami)" = "codex-agent"
+          if sudo -n -H -u codex-agent -- sudo -n true 2>/dev/null; then
+            echo "codex-agent unexpectedly has sudo access" >&2
+            exit 1
+          fi
+          if [[ -S /var/run/docker.sock ]] && sudo -n -H -u codex-agent -- test -r /var/run/docker.sock; then
+            echo "codex-agent unexpectedly has Docker socket access" >&2
+            exit 1
+          fi
+          PROBE=$(sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" mktemp "${{ github.workspace }}/app/.codex-write-probe-XXXXXX")
+          rm -f "$PROBE"
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" python --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" node --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" npm --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" npx --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" "$CODEX_BIN" --version
 
       - name: Run review orchestrator
         env:
           CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+          CODEX_RUN_AS_USER: codex-agent
+          CODEX_RUN_HOME: /home/codex-agent
+          CODEX_RUN_TEMP_DIR: ${{ runner.temp }}/codex-agent
           REVIEW_CLASSIFIER_API_KEY: ${{ secrets.REVIEW_CLASSIFIER_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}

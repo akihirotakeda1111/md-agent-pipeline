@@ -136,26 +136,24 @@ def test_classifier_and_codex_credentials_are_separated(production_root):
         assert not contains_reference(step.get("env", {}), "REVIEW_CLASSIFIER_API_KEY")
 
 
-def test_codex_action_allows_only_configured_coderabbit_bot(production_root):
+def test_review_uses_trusted_dedicated_user_setup(production_root):
     workflow = review_workflow(production_root)
     review = workflow["jobs"]["review"]
     assert review["if"] == "${{ needs.prepare.outputs.should_review == 'true' }}"
     prepare = workflow["jobs"]["prepare"]
-    assert "coderabbit_actor" in prepare["outputs"]
-    assert "steps.gate.outputs.coderabbit_actor" in str(prepare["outputs"]["coderabbit_actor"])
-    bootstrap = next(
+    assert "coderabbit_actor" not in prepare["outputs"]
+    assert "openai/codex-action" not in scalar_text(review)
+    dedicated_user = next(
         step
         for step in review["steps"]
-        if str(step.get("uses", "")).startswith("openai/codex-action@")
+        if step.get("name") == "Prepare dedicated Codex user and sandbox"
     )
-    inputs = bootstrap.get("with") or {}
-    assert inputs.get("allow-bots") in (None, False, "false")
-    allow_bots_users = str(inputs.get("allow-bot-users") or "")
-    assert allow_bots_users == "${{ needs.prepare.outputs.coderabbit_actor }}"
-    assert "*" not in allow_bots_users
-    assert "coderabbitai[bot]" not in allow_bots_users
-    assert inputs.get("prompt") in (None, "")
-    assert inputs.get("prompt-file") in (None, "")
-    assert "GITHUB_TOKEN" not in str(inputs)
-    assert "AGENT_PR_PAT" not in str(inputs)
-    assert "REVIEW_CLASSIFIER_API_KEY" not in str(bootstrap)
+    run = str(dedicated_user.get("run") or "")
+    assert "${{ runner.temp }}/orchestrator/agent/scripts/prepare-codex-user.sh" in run
+    assert "${{ github.workspace }}/app" in run
+    assert "GITHUB_TOKEN" not in run
+    orchestrator = next(
+        step for step in review["steps"] if "run-review.py" in str(step.get("run", ""))
+    )
+    assert orchestrator["env"]["CODEX_RUN_AS_USER"] == "codex-agent"
+    assert orchestrator["env"]["CODEX_RUN_HOME"] == "/home/codex-agent"

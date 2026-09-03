@@ -15,8 +15,6 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "agent-execute.yml"
 CONCURRENCY_GROUP = "autonomous-agent-${{ needs.parse-spec.outputs.task_id }}"
 EXECUTE_IF = "${{ needs.parse-spec.outputs.should_execute == 'true' }}"
-CODEX_ACTION = "openai/codex-action@v1"
-BOOTSTRAP_PLACEHOLDER = "unused-bootstrap-placeholder"
 
 
 def _step_index(steps: list[Any], predicate: Callable[[Any], bool]) -> int:
@@ -272,7 +270,17 @@ def collect_failures(text: str | None = None) -> list[str]:
     jobs_text = yaml.safe_dump(loaded.get("jobs"))
     _require("danger-full-access" not in jobs_text, "danger-full-access is forbidden", failures)
     _require("self-hosted" not in jobs_text, "self-hosted runners are not used", failures)
-    _require(CODEX_ACTION in raw, f"execute must bootstrap with {CODEX_ACTION}", failures)
+    _require(
+        "openai/codex-action" not in raw,
+        "execute must not use the host-mutating Codex Action bootstrap",
+        failures,
+    )
+    _require("drop-sudo" not in raw, "drop-sudo is forbidden", failures)
+    _require(
+        "unused-bootstrap-placeholder" not in raw,
+        "the obsolete bootstrap API placeholder is forbidden",
+        failures,
+    )
 
     if isinstance(execute_job, dict):
         steps = execute_job.get("steps")
@@ -288,7 +296,13 @@ def collect_failures(text: str | None = None) -> list[str]:
             )
             node_i = _step_index(steps, lambda step: _uses(step, "actions/setup-node@"))
             install_cli_i = _step_index(steps, lambda step: _run_contains(step, "npm install -g"))
-            bootstrap_i = _step_index(steps, lambda step: _uses(step, "openai/codex-action@"))
+            user_i = _step_index(steps, lambda step: _run_contains(step, "prepare-codex-user.sh"))
+            verify_i = _step_index(
+                steps,
+                lambda step: (
+                    isinstance(step, dict) and step.get("name") == "Verify dedicated Codex runtime"
+                ),
+            )
             run_i = _step_index(
                 steps, lambda step: _run_contains(step, "agent/scripts/run-work-unit.py")
             )
@@ -300,16 +314,17 @@ def collect_failures(text: str | None = None) -> list[str]:
                 < install_orch_i
                 < node_i
                 < install_cli_i
-                < bootstrap_i
+                < user_i
+                < verify_i
                 < run_i
                 < upload_i,
                 "execute setup must be checkout, toolchain, installs, "
-                "Codex bootstrap, orchestrator, artifact upload",
+                "dedicated Codex user, preflight, orchestrator, artifact upload",
                 failures,
             )
             _require(
-                prepare_i > install_orch_i and prepare_i < bootstrap_i,
-                "prepare-execute.py must run before Codex bootstrap",
+                prepare_i > install_orch_i and prepare_i < user_i,
+                "prepare-execute.py must run before dedicated Codex user setup",
                 failures,
             )
             _require(
@@ -317,59 +332,46 @@ def collect_failures(text: str | None = None) -> list[str]:
                 "upload-artifact must be the last execute step",
                 failures,
             )
-            for step in steps[bootstrap_i + 1 :]:
+            dedicated_user = steps[user_i] if user_i >= 0 else None
+            _require(
+                isinstance(dedicated_user, dict), "dedicated Codex user step is missing", failures
+            )
+            if isinstance(dedicated_user, dict):
+                setup = str(dedicated_user.get("run") or "")
                 _require(
-                    "sudo" not in yaml.safe_dump(step),
-                    "sudo must not be required after Codex bootstrap",
+                    "sudo bash agent/scripts/prepare-codex-user.sh" in setup,
+                    "dedicated user setup must run the trusted preparation script",
                     failures,
                 )
-
-            bootstrap = steps[bootstrap_i] if bootstrap_i >= 0 else None
-            if isinstance(bootstrap, dict):
                 _require(
-                    bootstrap.get("uses") == CODEX_ACTION,
-                    f"Codex bootstrap must use {CODEX_ACTION}",
+                    '--writable-path "${{ github.workspace }}/app"' in setup,
+                    "codex-agent write access must be limited to app/",
                     failures,
                 )
-                inputs = bootstrap.get("with")
-                _require(isinstance(inputs, dict), "Codex bootstrap inputs are missing", failures)
-                if isinstance(inputs, dict):
-                    _require(
-                        inputs.get("sandbox") == "workspace-write",
-                        "Codex bootstrap sandbox must be workspace-write",
-                        failures,
-                    )
-                    _require(
-                        inputs.get("safety-strategy") == "drop-sudo",
-                        "Codex bootstrap safety-strategy must be drop-sudo",
-                        failures,
-                    )
-                    _require(
-                        not inputs.get("prompt") and not inputs.get("prompt-file"),
-                        "Codex bootstrap must omit prompt so it does not replace the Orchestrator",
-                        failures,
-                    )
-                    _require(
-                        not inputs.get("permission-profile"),
-                        "Codex bootstrap must keep legacy workspace-write, not permission-profile",
-                        failures,
-                    )
-                    api_key = inputs.get("openai-api-key")
-                    _require(
-                        api_key == BOOTSTRAP_PLACEHOLDER,
-                        "Codex bootstrap must use a non-secret placeholder, not CODEX_API_KEY",
-                        failures,
-                    )
-                    _require(
-                        "secrets." not in str(api_key),
-                        "Codex bootstrap must not receive repository secrets",
-                        failures,
-                    )
-                    _require(
-                        "steps.codex-cli.outputs.version" in str(inputs.get("codex-version", "")),
-                        "Codex bootstrap must pin the same CLI version as agent/config.json",
-                        failures,
-                    )
+                _require(
+                    '--temp-root "${{ runner.temp }}/codex-agent"' in setup,
+                    "dedicated user setup must isolate its shared temp root",
+                    failures,
+                )
+            run_step = steps[run_i] if run_i >= 0 else None
+            _require(isinstance(run_step, dict), "orchestrator step is missing", failures)
+            if isinstance(run_step, dict):
+                run_env = run_step.get("env") or {}
+                _require(
+                    run_env.get("CODEX_RUN_AS_USER") == "codex-agent",
+                    "orchestrator must launch Codex as codex-agent",
+                    failures,
+                )
+                _require(
+                    run_env.get("CODEX_RUN_HOME") == "/home/codex-agent",
+                    "orchestrator must use the dedicated Codex home",
+                    failures,
+                )
+                _require(
+                    run_env.get("CODEX_RUN_TEMP_DIR") == "${{ runner.temp }}/codex-agent",
+                    "orchestrator must use the dedicated shared temp root",
+                    failures,
+                )
     for token in ("git commit", "git push", "gh pr create"):
         _require(token not in raw, f"Phase 6 operation is forbidden: {token}", failures)
     _require(
