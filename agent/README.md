@@ -300,7 +300,7 @@ Review Repair を将来有効化する場合も、Codex の変更後に Orchestr
 | `GITHUB_TOKEN` | GitHub read/write、reconciliation、status labels/comments、commit push | job permissions に従う。Codex へ渡さず、push 時だけ process-local HTTPS header を Orchestrator Git subprocess へ注入 |
 | `AGENT_PR_PAT` | `create_pull()` 専用 | PR author を PAT owner にするため Delivery の PR 作成 API だけで使用。Git push、reconciliation、Codex、classifier、Review へ渡さない |
 
-`openai/codex-action` は GitHub-hosted runner の sandbox bootstrap にだけ使用し、Repository secret は渡しません。Action の placeholder input は Production の Codex authentication path ではありません。
+GitHub-hosted runner では `openai/codex-action` の `drop-sudo` を使用せず、Codex subprocess だけを専用 OS ユーザー `codex-agent` で起動します。Orchestrator、Validation、Git / GitHub 操作、Artifact 処理は runner ユーザーのままです。`codex-agent` は workspace を読み取れますが、書き込み ACL は `app/` と専用 temp に限定され、sudo group / Docker group には所属しません。`CODEX_API_KEY` は従来どおり Codex subprocess の allowlist にだけ含めます。
 
 ### GitHub Actions Permissions
 
@@ -421,6 +421,8 @@ npm install -g @openai/codex@0.147.0
 ```
 
 Runner は non-interactive `codex exec`、`workspace-write` sandbox、JSON output、Repository-pinned model、user-config isolation を使用します。参考: [Codex repository](https://github.com/openai/codex)、[non-interactive mode](https://developers.openai.com/codex/noninteractive)、[environment variables](https://developers.openai.com/codex/environment-variables)、[approvals and security](https://developers.openai.com/codex/agent-approvals-security)。
+
+GitHub Actions では `agent/scripts/prepare-codex-user.sh` が専用ユーザー、共有 temp、限定 ACL、bubblewrap / AppArmor を準備します。Python / Node / npm / npx は専用ユーザーから事前確認します。Go、Rust、Playwright などを追加する場合は、workflow の `Prepare dedicated Codex user and sandbox` と `Verify dedicated Codex runtime` の間に setup step を追加してください。`GITHUB_PATH` に追加された共有 toolchain は Codex Runner が引き継ぎ、ユーザー固有 cache が必要な toolchain は `/home/codex-agent` 配下へインストールします。
 
 ## Testing Strategy
 

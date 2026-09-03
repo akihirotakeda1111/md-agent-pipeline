@@ -94,6 +94,9 @@ def test_review_job_checks_out_api_head_and_isolates_secrets() -> None:
     assert len(secret_steps) == 1
     env = secret_steps[0]["env"]
     assert env["CODEX_API_KEY"] == "${{ secrets.CODEX_API_KEY }}"
+    assert env["CODEX_RUN_AS_USER"] == "codex-agent"
+    assert env["CODEX_RUN_HOME"] == "/home/codex-agent"
+    assert env["CODEX_RUN_TEMP_DIR"] == "${{ runner.temp }}/codex-agent"
     assert env["REVIEW_CLASSIFIER_API_KEY"] == "${{ secrets.REVIEW_CLASSIFIER_API_KEY }}"
     assert "AGENT_PR_PAT" not in yaml.safe_dump(payload)
     run = secret_steps[0]["run"]
@@ -102,22 +105,27 @@ def test_review_job_checks_out_api_head_and_isolates_secrets() -> None:
     assert "--repo-root" in run
     assert "${{ github.workspace }}" in run
     assert "${{ needs.prepare.outputs.head_sha }}" in run
-    bootstrap = next(
+    assert "openai/codex-action" not in yaml.safe_dump(review)
+    assert "unused-bootstrap-placeholder" not in yaml.safe_dump(review)
+    dedicated_user = next(
         step
         for step in review["steps"]
-        if str(step.get("uses", "")).startswith("openai/codex-action@")
+        if step.get("name") == "Prepare dedicated Codex user and sandbox"
     )
-    inputs = bootstrap["with"]
-    assert inputs["openai-api-key"] == "unused-bootstrap-placeholder"
-    assert "secrets." not in str(inputs["openai-api-key"])
-    assert inputs.get("prompt") in (None, "")
-    assert inputs.get("prompt-file") in (None, "")
-    assert inputs["allow-bot-users"] == "${{ needs.prepare.outputs.coderabbit_actor }}"
-    assert "coderabbitai[bot]" not in str(inputs["allow-bot-users"])
-    assert inputs.get("allow-bots") in (None, False, "false")
+    assert (
+        "${{ runner.temp }}/orchestrator/agent/scripts/prepare-codex-user.sh"
+        in dedicated_user["run"]
+    )
+    assert '--writable-path "${{ github.workspace }}/app"' in dedicated_user["run"]
+    verify = next(
+        step for step in review["steps"] if step.get("name") == "Verify dedicated Codex runtime"
+    )
+    assert "whoami" in verify["run"]
+    assert "sudo -n true" in verify["run"]
+    assert "/var/run/docker.sock" in verify["run"]
     assert "merge" not in run.lower()
     prepare = payload["jobs"]["prepare"]
-    assert prepare["outputs"]["coderabbit_actor"] == "${{ steps.gate.outputs.coderabbit_actor }}"
+    assert "coderabbit_actor" not in prepare["outputs"]
     assert prepare["outputs"]["reason"] == "${{ steps.gate.outputs.reason }}"
 
 

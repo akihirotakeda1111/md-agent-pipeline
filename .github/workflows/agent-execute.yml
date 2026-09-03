@@ -25,22 +25,14 @@
 # - Official default pending queue is one run (queue: single). queue: max is not used.
 # - Do not re-push the same task_id until the in-progress execute job finishes.
 #
-# Codex sandbox bootstrap (execute job):
-# - openai/codex-action is environment prep only. It must not replace
-#   run-task.py / run_task_cycle() / Codex CLI.
-# - Omit prompt and prompt-file so the action does not run Codex.
-# - Official GitHub-hosted Linux bootstrap enables unprivileged user
-#   namespaces and clears AppArmor's userns gate so later
-#   `codex exec --sandbox workspace-write` is not blocked by
-#   `bwrap: loopback: Failed RTM_NEWADDR`. See openai/codex-action README
-#   (GitHub-hosted Linux runners) and issue #75 / PR #77.
-# - danger-full-access is forbidden. Keep workspace-write.
-# - drop-sudo is irreversible for the rest of the job: do all toolchain
-#   and install steps before the action; do not use sudo after it.
-# - Do not pass the repository Codex API secret into the action. Production auth
-#   stays CODEX_API_KEY on the Orchestrator step / Codex subprocess.
-#   A non-empty placeholder is required so the action still runs the
-#   Linux sandbox bootstrap (and the unused Responses API proxy).
+# Codex isolation (execute job):
+# - The runner user keeps Orchestrator, validation, delivery, and artifact work.
+# - Only the Codex subprocess runs as codex-agent, without sudo or Docker access.
+# - app/ is the dedicated user's writable subtree; .git stays read-only.
+# - The CLI still enforces `codex exec --sandbox workspace-write` as a separate
+#   boundary. bubblewrap and the Ubuntu AppArmor profile are prepared explicitly.
+# - CODEX_API_KEY is passed only to the Orchestrator step and then through the
+#   existing fail-closed Codex subprocess allowlist.
 #
 # Official references used while writing this file:
 # - https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows
@@ -49,7 +41,9 @@
 # - https://github.com/actions/checkout (persist-credentials, fetch-depth)
 # - https://github.com/actions/setup-python
 # - https://github.com/actions/setup-node
-# - https://github.com/openai/codex-action
+# - https://learn.chatgpt.com/ja-JP/docs/github-action
+# - https://learn.chatgpt.com/ja-JP/docs/non-interactive-mode
+# - https://learn.chatgpt.com/ja-JP/docs/sandboxing
 # - https://github.com/actions/upload-artifact
 # - https://github.com/actions/download-artifact
 # - https://docs.github.com/en/rest/pulls/pulls
@@ -143,24 +137,47 @@ jobs:
           node-version: "20"
 
       - name: Install pinned Codex CLI
-        id: codex-cli
         run: |
           PKG=$(python -c "from agent.config import load_config; c=load_config(); print(f'{c.codex.package}@{c.codex.version}')")
-          VER=$(python -c "from agent.config import load_config; print(load_config().codex.version)")
           npm install -g "$PKG"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Bootstrap Codex sandbox
-        uses: openai/codex-action@v1
-        with:
-          openai-api-key: unused-bootstrap-placeholder
-          sandbox: workspace-write
-          safety-strategy: drop-sudo
-          codex-version: ${{ steps.codex-cli.outputs.version }}
+      - name: Prepare dedicated Codex user and sandbox
+        run: |
+          sudo bash agent/scripts/prepare-codex-user.sh \
+            --workspace "${{ github.workspace }}" \
+            --writable-path "${{ github.workspace }}/app" \
+            --temp-root "${{ runner.temp }}/codex-agent"
+
+      # Extension point: add toolchain setup steps here. Setup actions that add
+      # shared executable directories to GITHUB_PATH are inherited by Codex;
+      # per-user caches should be installed under /home/codex-agent.
+      - name: Verify dedicated Codex runtime
+        run: |
+          CODEX_BIN=$(command -v codex)
+          CODEX_ENV=(env PATH="$PATH" HOME=/home/codex-agent TMPDIR="${{ runner.temp }}/codex-agent")
+          test "$(sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" whoami)" = "codex-agent"
+          if sudo -n -H -u codex-agent -- sudo -n true 2>/dev/null; then
+            echo "codex-agent unexpectedly has sudo access" >&2
+            exit 1
+          fi
+          if [[ -S /var/run/docker.sock ]] && sudo -n -H -u codex-agent -- test -r /var/run/docker.sock; then
+            echo "codex-agent unexpectedly has Docker socket access" >&2
+            exit 1
+          fi
+          PROBE=$(sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" mktemp "${{ github.workspace }}/app/.codex-write-probe-XXXXXX")
+          rm -f "$PROBE"
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" python --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" node --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" npm --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" npx --version
+          sudo -n -H -u codex-agent -- "${CODEX_ENV[@]}" "$CODEX_BIN" --version
 
       - name: Run orchestrator
         env:
           CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+          CODEX_RUN_AS_USER: codex-agent
+          CODEX_RUN_HOME: /home/codex-agent
+          CODEX_RUN_TEMP_DIR: ${{ runner.temp }}/codex-agent
           GITHUB_TOKEN: ""
         run: python agent/scripts/run-work-unit.py --spec "${{ needs.parse-spec.outputs.spec_path }}" --report-dir "${{ runner.temp }}/agent-report"
 

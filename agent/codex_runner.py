@@ -35,6 +35,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -111,6 +113,20 @@ _SECRET_ASSIGN = re.compile(
 _SK_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
 _GITHUB_TOKEN_VALUE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]+")
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$")
+_LINUX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+CODEX_RUN_AS_USER_ENV = "CODEX_RUN_AS_USER"
+CODEX_RUN_HOME_ENV = "CODEX_RUN_HOME"
+CODEX_RUN_TEMP_DIR_ENV = "CODEX_RUN_TEMP_DIR"
+
+_EXEC_WITH_EXACT_ENV = (
+    "import os,sys;"
+    "allowed=set(sys.argv[1].split(','));"
+    "child={k:v for k,v in os.environ.items() if k in allowed};"
+    "os.umask(0o007);"
+    "os.execve(sys.argv[2],sys.argv[2:],child)"
+)
 
 Executor = Callable[..., "ProcessResult"]
 
@@ -120,6 +136,13 @@ class ProcessResult:
     returncode: int
     stdout: str
     stderr: str
+
+
+@dataclass(frozen=True)
+class CodexExecutionIdentity:
+    user: str
+    home: Path
+    temp_root: Path
 
 
 @dataclass(frozen=True)
@@ -359,6 +382,121 @@ def build_codex_env(
     return build_allowlisted_env(source, include_keys=frozenset({api_key_env}))
 
 
+def resolve_codex_execution_identity(
+    source: Mapping[str, str] | None = None,
+) -> CodexExecutionIdentity | None:
+    """Resolve the optional CI-only dedicated user configuration.
+
+    These control variables configure the launcher and are deliberately not
+    copied into the Codex subprocess environment.
+    """
+    incoming = os.environ if source is None else source
+    user = str(incoming.get(CODEX_RUN_AS_USER_ENV, "")).strip()
+    if not user:
+        return None
+    if not _LINUX_USER_RE.fullmatch(user) or user == "root":
+        raise AgentError.environment_failure(
+            "CODEX_RUN_AS_USER must name a non-root Linux user",
+            code="INVALID_CODEX_RUN_USER",
+        )
+
+    home = Path(str(incoming.get(CODEX_RUN_HOME_ENV, "")).strip())
+    temp_root = Path(str(incoming.get(CODEX_RUN_TEMP_DIR_ENV, "")).strip())
+    if not home.is_absolute():
+        raise AgentError.environment_failure(
+            "CODEX_RUN_HOME must be an absolute path when CODEX_RUN_AS_USER is set",
+            code="INVALID_CODEX_RUN_HOME",
+        )
+    if not temp_root.is_absolute() or not temp_root.is_dir():
+        raise AgentError.environment_failure(
+            "CODEX_RUN_TEMP_DIR must be an existing absolute directory",
+            code="INVALID_CODEX_RUN_TEMP_DIR",
+        )
+    return CodexExecutionIdentity(user=user, home=home, temp_root=temp_root)
+
+
+def build_run_as_user_command(
+    command: list[str],
+    *,
+    env: Mapping[str, str],
+    identity: CodexExecutionIdentity,
+    api_key_env: str,
+) -> list[str]:
+    """Wrap Codex with narrowly scoped sudo; never use sudo -E.
+
+    The credential is preserved by name only and never copied into argv.
+    Other allowlisted values are explicit ``env`` assignments so sudo's
+    ``secure_path`` cannot hide setup-action toolchains from Codex.
+    """
+    if not _ENV_NAME_RE.fullmatch(api_key_env):
+        raise AgentError.environment_failure(
+            "invalid Codex API key environment variable name",
+            code="INVALID_CODEX_API_KEY_ENV",
+        )
+    path_value = env.get("PATH")
+    codex_bin = shutil.which(command[0], path=path_value)
+    if codex_bin is None:
+        raise AgentError.environment_failure(
+            f"Codex CLI not found: {command[0]}. Install official @openai/codex@0.147.0",
+            code="CODEX_NOT_FOUND",
+        )
+    sudo_bin = shutil.which("sudo", path=path_value)
+    if sudo_bin is None:
+        raise AgentError.environment_failure(
+            "sudo is required to launch Codex as the dedicated CI user",
+            code="CODEX_SUDO_NOT_FOUND",
+        )
+    env_bin = shutil.which("env", path=path_value)
+    if env_bin is None:
+        raise AgentError.environment_failure(
+            "env is required to build the dedicated Codex environment",
+            code="CODEX_ENV_NOT_FOUND",
+        )
+    python_bin = Path(sys.executable).resolve()
+    if not python_bin.is_file():
+        raise AgentError.environment_failure(
+            "Python is required to build the dedicated Codex environment",
+            code="CODEX_PYTHON_NOT_FOUND",
+        )
+
+    target_env = dict(env)
+    target_env.update(
+        {
+            "HOME": str(identity.home),
+            "USER": identity.user,
+            "LOGNAME": identity.user,
+            "TMPDIR": str(identity.temp_root),
+            "TMP": str(identity.temp_root),
+            "TEMP": str(identity.temp_root),
+        }
+    )
+    for key in ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME"):
+        target_env.pop(key, None)
+
+    wrapped = [sudo_bin, "-n", "-H"]
+    if api_key_env in target_env:
+        wrapped.append(f"--preserve-env={api_key_env}")
+    wrapped.extend(["-u", identity.user, "--", env_bin])
+    wrapped.extend(
+        f"{key}={value}" for key, value in sorted(target_env.items()) if key != api_key_env
+    )
+    # The tiny trusted launcher replaces sudo-added variables with the exact
+    # allowlist and applies a cooperative umask. The API key remains in the
+    # environment throughout and is never copied into argv.
+    allowed_names = ",".join(sorted(ENV_ALLOWLIST | {api_key_env}))
+    wrapped.extend(
+        [
+            str(python_bin),
+            "-c",
+            _EXEC_WITH_EXACT_ENV,
+            allowed_names,
+            codex_bin,
+            *command[1:],
+        ]
+    )
+    return wrapped
+
+
 def detach_codex_api_key(
     source: Mapping[str, str] | None = None,
     *,
@@ -554,14 +692,24 @@ def run_codex(
             spec, task, repo_root=root, runtime_policy=cfg.runtime_edit_policy
         )
     )
+    execution_identity = resolve_codex_execution_identity(env)
     child_env = build_codex_env(env, api_key_env=cfg.codex.api_key_env)
     api_key_value = child_env.get(cfg.codex.api_key_env)
     secrets = [api_key_value] if api_key_value else []
     api_key_env_present = bool((api_key_value or "").strip())
     resume_thread_id = normalize_codex_thread_id(thread_id)
 
-    with tempfile.TemporaryDirectory(prefix="codex-run-") as tmp:
+    temp_parent = str(execution_identity.temp_root) if execution_identity else None
+    with tempfile.TemporaryDirectory(prefix="codex-run-", dir=temp_parent) as tmp:
+        if execution_identity is not None:
+            # TemporaryDirectory defaults to 0700. The workflow's default ACL
+            # supplies the named-user entry; opening the mask lets that entry
+            # reach this one invocation without exposing the rest of RUNNER_TEMP.
+            os.chmod(tmp, 0o770)
         last_message_path = Path(tmp) / "last-message.txt"
+        if execution_identity is not None:
+            last_message_path.touch(mode=0o660)
+            os.chmod(last_message_path, 0o660)
         if resume_thread_id is None:
             command = build_codex_command(
                 last_message_path=last_message_path,
@@ -572,6 +720,13 @@ def run_codex(
                 last_message_path=last_message_path,
                 thread_id=resume_thread_id,
                 config=cfg.codex,
+            )
+        if execution_identity is not None:
+            command = build_run_as_user_command(
+                command,
+                env=child_env,
+                identity=execution_identity,
+                api_key_env=cfg.codex.api_key_env,
             )
         started = time.monotonic()
         process = (executor or _default_executor)(
@@ -622,6 +777,7 @@ def run_codex(
             "spec_id": spec.id,
             "duration_ms": elapsed_ms,
             "api_key_env_present": api_key_env_present,
+            "run_as_user": execution_identity.user if execution_identity else None,
             "thread_id": resolved_thread_id,
         },
         diagnostic=diagnostic,
@@ -645,28 +801,39 @@ def _default_executor(
     stdin: str,
 ) -> ProcessResult:
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command,
             cwd=cwd,
             env=dict(env),
-            input=stdin,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
+            start_new_session=os.name == "posix",
         )
     except FileNotFoundError as exc:
         raise AgentError.environment_failure(
             f"Codex CLI not found: {command[0]}. Install official @openai/codex@0.147.0",
             code="CODEX_NOT_FOUND",
         ) from exc
+
+    try:
+        stdout, stderr = process.communicate(input=stdin, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
+        if os.name == "posix":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            process.kill()
+        process.communicate()
         raise AgentError.environment_failure(
             f"codex exec timed out after {timeout}s",
             code="CODEX_TIMEOUT",
         ) from exc
     return ProcessResult(
-        returncode=completed.returncode,
-        stdout=completed.stdout or "",
-        stderr=completed.stderr or "",
+        returncode=process.returncode,
+        stdout=stdout or "",
+        stderr=stderr or "",
     )

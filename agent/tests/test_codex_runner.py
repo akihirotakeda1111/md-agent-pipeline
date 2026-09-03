@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from agent.codex_runner import (
+    CodexExecutionIdentity,
     ProcessResult,
     _default_executor,
     attach_codex_api_key,
@@ -19,11 +20,13 @@ from agent.codex_runner import (
     build_codex_resume_command,
     build_implementation_prompt,
     build_post_codex_diagnostic,
+    build_run_as_user_command,
     detach_codex_api_key,
     extract_jsonl_error,
     extract_thread_id,
     normalize_codex_thread_id,
     redact_secrets,
+    resolve_codex_execution_identity,
     resolve_task,
     run_codex,
     sanitize_diagnostic_text,
@@ -168,6 +171,9 @@ def test_env_allowlist_excludes_github_and_openai_keys() -> None:
             "AWS_SECRET_ACCESS_KEY": "aws-secret",
             "DATABASE_URL": "postgres://x",
             "REVIEW_CLASSIFIER_API_KEY": "review-secret",
+            "CODEX_RUN_AS_USER": "codex-agent",
+            "CODEX_RUN_HOME": "/home/codex-agent",
+            "CODEX_RUN_TEMP_DIR": "/tmp/codex-agent",
         }
     )
     assert env["CODEX_API_KEY"] == "codex-secret"
@@ -179,6 +185,80 @@ def test_env_allowlist_excludes_github_and_openai_keys() -> None:
     assert "AWS_SECRET_ACCESS_KEY" not in env
     assert "DATABASE_URL" not in env
     assert "REVIEW_CLASSIFIER_API_KEY" not in env
+    assert "CODEX_RUN_AS_USER" not in env
+    assert "CODEX_RUN_HOME" not in env
+    assert "CODEX_RUN_TEMP_DIR" not in env
+
+
+def test_resolve_codex_execution_identity_is_optional_and_fail_closed(tmp_path: Path) -> None:
+    assert resolve_codex_execution_identity({"PATH": "/bin"}) is None
+
+    identity = resolve_codex_execution_identity(
+        {
+            "CODEX_RUN_AS_USER": "codex-agent",
+            "CODEX_RUN_HOME": str(tmp_path / "home"),
+            "CODEX_RUN_TEMP_DIR": str(tmp_path),
+        }
+    )
+    assert identity == CodexExecutionIdentity(
+        user="codex-agent",
+        home=tmp_path / "home",
+        temp_root=tmp_path,
+    )
+
+    with pytest.raises(AgentError) as exc_info:
+        resolve_codex_execution_identity(
+            {
+                "CODEX_RUN_AS_USER": "root",
+                "CODEX_RUN_HOME": str(tmp_path / "home"),
+                "CODEX_RUN_TEMP_DIR": str(tmp_path),
+            }
+        )
+    assert exc_info.value.code == "INVALID_CODEX_RUN_USER"
+
+
+def test_run_as_user_wrapper_preserves_only_api_key_without_putting_value_in_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binaries = {
+        "codex": "/opt/codex/bin/codex",
+        "sudo": "/usr/bin/sudo",
+        "env": "/usr/bin/env",
+    }
+    monkeypatch.setattr(
+        "agent.codex_runner.shutil.which",
+        lambda name, path=None: binaries.get(name),
+    )
+    identity = CodexExecutionIdentity(
+        user="codex-agent",
+        home=Path("/home/codex-agent"),
+        temp_root=tmp_path,
+    )
+    wrapped = build_run_as_user_command(
+        ["codex", "exec", "--sandbox", "workspace-write", "-"],
+        env={
+            "PATH": "/opt/codex/bin:/usr/bin",
+            "HOME": "/home/runner",
+            "CODEX_API_KEY": "codex-secret",
+        },
+        identity=identity,
+        api_key_env="CODEX_API_KEY",
+    )
+
+    assert wrapped[:4] == [
+        "/usr/bin/sudo",
+        "-n",
+        "-H",
+        "--preserve-env=CODEX_API_KEY",
+    ]
+    assert "-E" not in wrapped
+    assert wrapped[wrapped.index("-u") + 1] == "codex-agent"
+    assert "/opt/codex/bin/codex" in wrapped
+    assert f"HOME={identity.home}" in wrapped
+    assert f"TMPDIR={tmp_path}" in wrapped
+    assert any("os.umask(0o007)" in item for item in wrapped)
+    assert any("os.execve" in item for item in wrapped)
+    assert "codex-secret" not in "\n".join(wrapped)
 
 
 def test_non_codex_allowlist_excludes_codex_api_key() -> None:
@@ -263,6 +343,107 @@ def test_mock_codex_success(tmp_path: Path) -> None:
     assert "AGENT_PR_PAT" not in captured["env"]
     assert captured["env"]["CODEX_API_KEY"] == "codex-secret"
     assert "implementation engine" in str(captured["stdin"])
+
+
+def test_run_codex_uses_dedicated_user_and_shared_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, task = _spec_and_task()
+    captured: dict[str, object] = {}
+    binaries = {
+        "codex": "/opt/codex/bin/codex",
+        "sudo": "/usr/bin/sudo",
+        "env": "/usr/bin/env",
+    }
+    monkeypatch.setattr(
+        "agent.codex_runner.shutil.which",
+        lambda name, path=None: binaries.get(name),
+    )
+
+    def executor(command: list[str], *, env: dict[str, str], **_kwargs: object) -> ProcessResult:
+        captured["command"] = command
+        captured["env"] = dict(env)
+        output_path = _last_message_path(command)
+        captured["output_path"] = output_path
+        output_path.write_text("dedicated user run\n", encoding="utf-8")
+        return ProcessResult(0, '{"type":"item.completed"}\n', "")
+
+    home = tmp_path / "home"
+    result = run_codex(
+        spec,
+        task,
+        repo_root=REPO_ROOT,
+        env={
+            "PATH": "/opt/codex/bin:/usr/bin",
+            "CODEX_API_KEY": "codex-secret",
+            "GITHUB_TOKEN": "github-secret",
+            "CODEX_RUN_AS_USER": "codex-agent",
+            "CODEX_RUN_HOME": str(home),
+            "CODEX_RUN_TEMP_DIR": str(tmp_path),
+        },
+        executor=executor,
+    )
+
+    command = captured["command"]
+    child_env = captured["env"]
+    output_path = captured["output_path"]
+    assert isinstance(command, list)
+    assert isinstance(child_env, dict)
+    assert isinstance(output_path, Path)
+    assert command[0] == "/usr/bin/sudo"
+    assert command[command.index("-u") + 1] == "codex-agent"
+    assert "--sandbox" in command
+    assert command[command.index("--sandbox") + 1] == "workspace-write"
+    assert "codex-secret" not in "\n".join(command)
+    assert "GITHUB_TOKEN" not in child_env
+    assert "CODEX_RUN_AS_USER" not in child_env
+    assert output_path.parent.parent == tmp_path
+    assert result.final_response == "dedicated user run\n"
+    assert result.metadata["run_as_user"] == "codex-agent"
+
+
+def test_run_codex_resume_keeps_dedicated_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, task = _spec_and_task()
+    captured: dict[str, object] = {}
+    binaries = {
+        "codex": "/opt/codex/bin/codex",
+        "sudo": "/usr/bin/sudo",
+        "env": "/usr/bin/env",
+    }
+    monkeypatch.setattr(
+        "agent.codex_runner.shutil.which",
+        lambda name, path=None: binaries.get(name),
+    )
+
+    def executor(command: list[str], **_kwargs: object) -> ProcessResult:
+        captured["command"] = command
+        _last_message_path(command).write_text("resumed\n", encoding="utf-8")
+        return ProcessResult(0, "", "")
+
+    thread_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    home = tmp_path / "home"
+    result = run_codex(
+        spec,
+        task,
+        repo_root=REPO_ROOT,
+        env={
+            "PATH": "/opt/codex/bin:/usr/bin",
+            "CODEX_RUN_AS_USER": "codex-agent",
+            "CODEX_RUN_HOME": str(home),
+            "CODEX_RUN_TEMP_DIR": str(tmp_path),
+        },
+        executor=executor,
+        thread_id=thread_id,
+    )
+
+    command = captured["command"]
+    assert isinstance(command, list)
+    assert "resume" in command
+    assert f"HOME={home}" in command
+    assert command[command.index("-u") + 1] == "codex-agent"
+    assert result.thread_id == thread_id
 
 
 def test_mock_codex_failure_propagates_exit_code(capsys: pytest.CaptureFixture[str]) -> None:

@@ -10,7 +10,7 @@ B. Real Push Integration
    01 normal / 02 invalid / 03 feature-branch skip
    → ephemeral branch へ spec を push
    → production jobs
-   → 01 の execute は openai/codex-action の sandbox bootstrap のあと
+   → 01 の execute は専用 OS ユーザーと Codex sandbox の準備後
      production Orchestrator（run-work-unit.py → deliver.py）
 
 C. Real workflow_dispatch Integration
@@ -73,9 +73,9 @@ JSON の各ケースは `status`（PASS/FAIL）、job conclusion、`run_id`、UR
 | `03-feature-branch-skip` | push | 正当 spec、`base_branch` = default branch ≠ branch | なし | workflow success、Parse spec success、Execute / Deliver skipped |
 | `04-dispatch-skip` | workflow_dispatch `--ref` ephemeral | 専用 fixture を `specs/tasks/_it-*.md` に載せる。`base_branch` = default branch ≠ branch | なし | event=workflow_dispatch、Parse spec success、Execute / Deliver skipped |
 
-01 だけ execute job が始まります。intake のため spec の `base_branch` は spec を push した ephemeral source です。Deliver が PR を開けるよう `target_branch` は別名にします。本番 YAML では `openai/codex-action` が prompt なしの sandbox bootstrap を先に走り、そのあと `run-work-unit.py` が Real Codex を起動します。Action は Orchestrator の代替ではありません。bootstrap が失敗すれば execute は Orchestrator まで到達せず FAIL します。01 だけリポジトリ Secret `CODEX_API_KEY` と `AGENT_PR_PAT` が必要です。workflow 全体の success も確認します。Deliver の PR 内容は Phase 5 の主検証対象ではなく `github-pr-e2e` です。完了後は source branch、target branch、生成 PR を削除します。
+01 だけ execute job が始まります。intake のため spec の `base_branch` は spec を push した ephemeral source です。Deliver が PR を開けるよう `target_branch` は別名にします。本番 YAML では専用 OS ユーザー、`app/` の限定 ACL、共有 temp、bubblewrap / AppArmor を先に準備し、そのあと `run-work-unit.py` が Real Codex を `codex-agent` として起動します。準備または preflight が失敗すれば execute は Orchestrator まで到達せず FAIL します。01 だけリポジトリ Secret `CODEX_API_KEY` と `AGENT_PR_PAT` が必要です。workflow 全体の success も確認します。Deliver の PR 内容は Phase 5 の主検証対象ではなく `github-pr-e2e` です。完了後は source branch、target branch、生成 PR を削除します。
 
-02–04 は execute が始まらないため Secret なしで回せます。bootstrap も走りません。04 の `--ref` に default branch を渡してはいけません。正当 spec だと Real Codex が起動します。
+02–04 は execute が始まらないため Secret なしで回せます。専用ユーザー準備も走りません。04 の `--ref` に default branch を渡してはいけません。正当 spec だと Real Codex が起動します。
 
 ## 構成
 
